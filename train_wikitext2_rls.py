@@ -10,13 +10,14 @@ from lact_llm.lact_model import LaCTSWIGLUConfig, LaCTForCausalLM
 
 
 def get_wikitext2_tokens(tokenizer):
-    ds = load_dataset("wikitext", "wikitext-2-raw-v1")
+    ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1")
     train_ids = tokenizer("\n\n".join(ds["train"]["text"]), return_tensors="pt")["input_ids"][0]
     val_ids = tokenizer("\n\n".join(ds["validation"]["text"]), return_tensors="pt")["input_ids"][0]
     return train_ids, val_ids
 
 
 @torch.no_grad()
+@torch.compiler.set_stance("force_eager")
 def eval_ppls(model, val_ids, lengths=(512, 1024, 2048, 4096, 8192), n_batches=8):
     model.eval()
     results = {}
@@ -49,6 +50,7 @@ def train_one(mode, train_ids, val_ids, args):
         use_muon=True,
         use_momentum=True,
         ttt_loss_type=mode,
+        ttt_nope=args.ttt_nope,
         rls_cg_iters=args.cg_iters,
         rls_init_lambda=args.init_lambda,
         fp32_states=True,
@@ -65,9 +67,11 @@ def train_one(mode, train_ids, val_ids, args):
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     t0 = time.time()
+    t_steady = None
+    timer_warmup = min(20, max(1, args.steps // 10))
     max_start = len(train_ids) - args.seq_len - 1
 
-    print(f"\n================ {mode} ({args.steps} steps, T={args.seq_len}, C={args.chunk_size}) ================")
+    print(f"\n================ {mode} ({args.steps} steps, T={args.seq_len}, C={args.chunk_size}, ttt_nope={args.ttt_nope}) ================")
     for step in range(1, args.steps + 1):
         starts = torch.randint(0, max_start, (args.batch_size,))
         batch = torch.stack([train_ids[s : s + args.seq_len] for s in starts]).cuda()
@@ -80,14 +84,29 @@ def train_one(mode, train_ids, val_ids, args):
         opt.step()
         sched.step()
 
+        if step == timer_warmup:
+            torch.cuda.synchronize()
+            t_steady = time.time()
+
         if step == 1 or step % args.log_every == 0 or step == args.steps:
             elapsed = (time.time() - t0) / 60.0
             print(f"[{mode}] step {step:4d}/{args.steps} | lr {sched.get_last_lr()[0]:.1e} | loss {loss.item():.3f} | {elapsed:.1f}m")
 
+    torch.cuda.synchronize()
+    steady_sec = time.time() - t_steady
+    steady_steps = args.steps - timer_warmup
+    tok_per_sec = round((steady_steps * args.batch_size * args.seq_len) / steady_sec, 1)
+    steady_min = round((steady_sec / steady_steps) * args.steps / 60.0, 2)
+
     ppls = eval_ppls(model, val_ids)
     elapsed = round((time.time() - t0) / 60.0, 2)
-    print(f"  -> {mode} PPLs: {ppls} ({elapsed} min)")
-    return {"ppls": ppls, "elapsed_min": elapsed}
+    print(f"  -> {mode} PPLs: {ppls} | steady: {steady_min}m ({tok_per_sec} tok/s) | total: {elapsed}m")
+    return {
+        "ppls": ppls,
+        "elapsed_min": elapsed,
+        "steady_min": steady_min,
+        "tok_per_sec": tok_per_sec,
+    }
 
 
 def main():
@@ -106,6 +125,7 @@ def main():
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--cg_iters", type=int, default=5)
     p.add_argument("--init_lambda", type=float, default=0.1)
+    p.add_argument("--ttt_nope", action="store_true")
     p.add_argument("--log_every", type=int, default=300)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out_json", type=str, default="wikitext2_rls_results.json")

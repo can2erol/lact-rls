@@ -48,3 +48,8 @@ dist/
 *.egg-info/
 .eggs/
 .venv/
+.venv-cuda/
+.venv-cuda/
+
+*.log
+ckpts_fineweb_125m/

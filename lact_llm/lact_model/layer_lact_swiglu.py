@@ -12,9 +12,8 @@ import torch.utils.checkpoint
 from transformers.utils import logging
 
 from fla.models.utils import Cache
-from fla.modules import RMSNorm, RotaryEmbedding
+from fla.modules import RMSNorm, RotaryEmbedding, ShortConvolution  # [RLS-V3]
 import torch.nn.functional as F
-import torch.nn as nn
 from einops import rearrange, repeat
 
 from .ttt_operation import (
@@ -51,22 +50,6 @@ def inv_softplus(x):
 
 
 class LowRankFastWeight(nn.Module):
-    """
-    Low rank fast weight. This is a compromise to keep the number of parameters low when comparing against baselines.
-    Idealy, low-rank parameterization always hurts the performance.
-    Args:
-        num_heads: number of heads
-        out_features: output features
-        in_features: input features
-        rank: rank of the low rank fast weight
-        init_gain: initialization gain
-        add_identity: whether to add identity matrix to the fast weight
-    Returns:
-        W: [num_heads, out_features, in_features]
-    W = W_left @ W_right + I * 0.5
-        where I is the identity matrix if add_identity is True.
-    """
-
     def __init__(
         self,
         num_heads,
@@ -90,24 +73,13 @@ class LowRankFastWeight(nn.Module):
         print("init low rank fast weight", num_heads, out_features, in_features, rank)
 
     def _init_weights(self):
-
         nn.init.normal_(self.w_left, std=1.0 / math.sqrt(self.rank) * self.init_gain)
         nn.init.normal_(
             self.w_right, std=1.0 / math.sqrt(self.in_features) * self.init_gain
         )
 
-    def forward(
-        self,
-    ):
-        """
-        Returns:
-            W: [num_heads, out_features, in_features]
-            W = W_left @ W_right + I * 0.5
-            where I is the identity matrix if add_identity is True.
-        """
-
+    def forward(self):
         W = self.w_left @ self.w_right
-
         if self.add_identity:
             W += (
                 torch.eye(
@@ -115,7 +87,6 @@ class LowRankFastWeight(nn.Module):
                 ).unsqueeze(0)
                 * 0.5
             )
-
         return W
 
 
@@ -145,19 +116,18 @@ class LaCTSWIGLULayer(nn.Module):
         w0_w2_low_rank: int = -1,
         use_momentum: bool = False,
         ttt_loss_type: str = "dot_product",
-        fw_init_gain: float = 0.5,  # init the fast weights
+        fw_init_gain: float = 0.5,
         use_fused_kernel: bool = False,
         fp32_states: bool = False,
-        rls_cg_iters: int = 5,          # [RLS-ADD] CG iterations for full-P solve
-        rls_init_lambda: float = 0.1,   # [RLS-ADD] initial prior precision lambda
+        rls_cg_iters: int = 5,          # [RLS-ADD]
+        rls_init_lambda: float = 0.1,   # [RLS-ADD]
     ):
         super().__init__()
 
         self.hidden_size = hidden_size
-        self.num_heads = num_attn_heads  # num of heads for attention
+        self.num_heads = num_attn_heads
         self.inter_multi = inter_multi
         self.window_size = window_size
-        # head dim for attention
         self.head_dim = hidden_size // num_attn_heads
 
         self.qkv = nn.Linear(hidden_size, hidden_size * 3, bias=qkv_bias)
@@ -193,9 +163,14 @@ class LaCTSWIGLULayer(nn.Module):
         self.w0_w2_low_rank = w0_w2_low_rank
         self.fw_init_gain = fw_init_gain
 
-        # Low Rank parameterization of the fast weights.
-        # This is a compromise to keep the number of parameters low when comparing against baselines.
-        # Idealy, low-rank parameterization always hurts the performance.
+        # [RLS-V2/V3] Flags for scale-fixed and frontier RLS variants
+        self.ttt_loss_type = ttt_loss_type
+        self.rls_v2 = self.ttt_loss_type in (
+            "rls_frozen_basis_diag_v2",
+            "rls_frozen_basis_diag_v3",
+        )
+        self.rls_v3 = self.ttt_loss_type == "rls_frozen_basis_diag_v3"
+
         if self.w0_w2_low_rank > 0:
             self.w0 = LowRankFastWeight(
                 self.num_fw_heads,
@@ -216,19 +191,19 @@ class LaCTSWIGLULayer(nn.Module):
         else:
             self.w0 = nn.Parameter(
                 torch.randn(self.num_fw_heads, int(d_h), d_in) / math.sqrt(d_in)
-            )  # [num_fw_heads, d_h, d_in]
+            )
             self.w2 = nn.Parameter(
                 torch.randn(self.num_fw_heads, int(d_h), d_in) / math.sqrt(d_in)
-            )  # [num_fw_heads, d_h, d_in]
+            )
         self.w1 = nn.Parameter(
             torch.randn(self.num_fw_heads, int(d_out), d_h) / math.sqrt(d_h)
-        )  # [num_fw_heads, d_out, d_h]
+        )
 
         #### Per-Token LR parameterization.
         self.lr_dim = int(lr_dim * 3 * self.num_fw_heads)
         self.lr_proj = nn.Linear(self.hidden_size, self.lr_dim)
-        base_lr = 0.001
-        # Lr parameterization and initialization
+        # [RLS-V2] Use O(1) initial LR when phi is L2-normalized so H_diag matches lambda
+        base_lr = 1.0 if self.rls_v2 else 0.001
         if lr_parameterization.lower() == "mamba":
             self.base_lr_inv = inv_softplus(base_lr)
         self.lr_parameterization = lr_parameterization
@@ -238,10 +213,8 @@ class LaCTSWIGLULayer(nn.Module):
         self.qk_offset = nn.Parameter(torch.zeros(hidden_size, 2))
         self.learnable_ttt_scale = learnable_ttt_scale
         if self.learnable_ttt_scale:
-            # per-head scaling.
             self.ttt_scale_proj = nn.Linear(hidden_size, self.num_fw_heads)
 
-        # ttt output norm per head.
         self.ttt_norm = RMSNorm(self.fw_head_dim, elementwise_affine=True)
 
         self.use_momentum = use_momentum
@@ -251,36 +224,68 @@ class LaCTSWIGLULayer(nn.Module):
                 nn.Sigmoid(),
             )
 
-        self.ttt_loss_type = ttt_loss_type
         self.use_fused_kernel = use_fused_kernel
         self.fp32_states = fp32_states
-        self.rls_cg_iters = rls_cg_iters          # [RLS-ADD]
-        self.rls_init_lambda = rls_init_lambda    # [RLS-ADD]
+        self.rls_cg_iters = rls_cg_iters
+        self.rls_init_lambda = rls_init_lambda
 
-        # [RLS-ADD] Allow Bayesian Leaky-RLS (full P_c and diagonal EWC ablation)
         assert self.ttt_loss_type in [
             "dot_product",
+            "dot_product_leaky",
             "bayesian_leaky_rls",
             "bayesian_leaky_rls_diag",
+            "bayesian_rls_diag_noleak",
+            "rls_frozen_basis_diag",
+            "rls_frozen_basis_full",
+            "rls_frozen_basis_diag_v2",   # [RLS-V2]
+            "rls_frozen_basis_diag_v3",   # [RLS-V3]
+            "rls_residual_w0w2_diag",
+            "rls_residual_w0w2_full",
         ], f"Loss type {self.ttt_loss_type} not supported"
 
-        # [RLS-ADD] Data-dependent forgetting gate gamma_c and learnable prior precision lambda
-        if self.ttt_loss_type.startswith("bayesian_leaky_rls"):
-            self.gamma_proj = nn.Linear(hidden_size, self.num_fw_heads)
-            nn.init.constant_(self.gamma_proj.bias, 3.0)  # sigmoid(3.0) ~= 0.953
+        # [RLS-V3] Short causal conv (k=4) + low-rank SiLU output gate (~1.5M params total)
+        if self.rls_v3:
+            self.q_conv = ShortConvolution(
+                hidden_size=self.hidden_size, kernel_size=4, activation="silu"
+            )
+            self.k_conv = ShortConvolution(
+                hidden_size=self.hidden_size, kernel_size=4, activation="silu"
+            )
+            self.v_conv = ShortConvolution(
+                hidden_size=self.hidden_size, kernel_size=4, activation="silu"
+            )
+            self.g_proj = nn.Sequential(
+                nn.Linear(self.hidden_size, 64, bias=False),
+                nn.Linear(64, self.hidden_size, bias=False),
+            )
+
+        # [RLS-ADD / RLS-V3] Data-dependent forgetting gate gamma_c
+        if self.ttt_loss_type in (
+            "bayesian_leaky_rls",
+            "bayesian_leaky_rls_diag",
+            "dot_product_leaky",
+            "rls_frozen_basis_diag",
+            "rls_frozen_basis_full",
+            "rls_frozen_basis_diag_v2",
+            "rls_frozen_basis_diag_v3",
+            "rls_residual_w0w2_diag",
+            "rls_residual_w0w2_full",
+        ):
+            if self.rls_v3:
+                gamma_down = nn.Linear(hidden_size, 64, bias=False)
+                gamma_up = nn.Linear(64, self.num_fw_heads * self.d_h, bias=True)
+                nn.init.constant_(gamma_up.bias, 3.0)  # sigmoid(3.0) ~= 0.953
+                self.gamma_proj = nn.Sequential(gamma_down, gamma_up)
+            else:
+                self.gamma_proj = nn.Linear(hidden_size, self.num_fw_heads)
+                nn.init.constant_(self.gamma_proj.bias, 3.0)  # sigmoid(3.0) ~= 0.953
+
+        if self.ttt_loss_type.startswith("bayesian_") or self.ttt_loss_type.startswith("rls_"):
             self.log_rls_lambda = nn.Parameter(
                 torch.full((self.num_fw_heads, 1, 1), inv_softplus(rls_init_lambda))
             )
 
     def _rescale_qk(self, q, k):
-        """
-        Args:
-            q: [b, s, d]
-            k: [b, s, d]
-        Returns:
-            q: [b, s, d]
-            k: [b, s, d]
-        """
         qk_scale = self.qk_scale.view(1, 1, -1, 2)
         qk_offset = self.qk_offset.view(1, 1, -1, 2)
         q = q * qk_scale[:, :, :, 0] + qk_offset[:, :, :, 0]
@@ -289,7 +294,7 @@ class LaCTSWIGLULayer(nn.Module):
 
     def forward(
         self,
-        hidden_states: torch.Tensor,  # [b, s, d]
+        hidden_states: torch.Tensor,
         attention_mask: Optional[torch.LongTensor] = None,
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
@@ -304,14 +309,13 @@ class LaCTSWIGLULayer(nn.Module):
             )
 
         batch_size, q_len, _ = hidden_states.size()
+        cu_seqlens = kwargs.get("cu_seqlens", None)
 
         q, k, v = self.qkv(hidden_states).chunk(3, dim=-1)
-        #### compute window attention first, then do ttt. ####
 
         if self.attn_qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
 
-        # rescale and reshift the q, k for test-time training layer.
         fast_q, fast_k = self._rescale_qk(q, k)
         fast_v = v
 
@@ -319,16 +323,12 @@ class LaCTSWIGLULayer(nn.Module):
         k = rearrange(k, "... (h d) -> ... h d", d=self.head_dim)
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_dim)
 
-        # WARNING: current implementation ignores cu_seqlens for ttt-layer.
-        cu_seqlens = kwargs.get("cu_seqlens", None)
-
         seqlen_offset, max_seqlen = 0, q_len
         if past_key_values is not None:
             seqlen_offset = past_key_values.get_seq_length(self.layer_idx)
             max_seqlen = q.shape[1] + seqlen_offset
 
             if attention_mask is not None:
-                # to deliminate the offsets of padding tokens
                 seqlen_offset = (
                     seqlen_offset + attention_mask.sum(-1) - attention_mask.shape[-1]
                 )
@@ -336,7 +336,7 @@ class LaCTSWIGLULayer(nn.Module):
 
         if self.max_position_embeddings is not None:
             max_seqlen = max(max_seqlen, self.max_position_embeddings)
-        # [b, s, n_h, d]
+
         q, k = self.rotary(
             q,
             k,
@@ -363,7 +363,6 @@ class LaCTSWIGLULayer(nn.Module):
                 "Please install Flash Attention via `pip install flash-attn --no-build-isolation` first"
             )
 
-        # Contains at least one padding token in the sequence
         if attention_mask is not None:
             q, k, v, indices_q, cu_seq_lens, max_seq_lens = self._upad_input(
                 q, k, v, attention_mask, q_len
@@ -411,12 +410,17 @@ class LaCTSWIGLULayer(nn.Module):
         o = o.reshape(batch_size, q_len, -1)
 
         ##### TTT starts here.
-        # Split heads then merge it to batch dimension
+        # [RLS-V3] Depthwise short causal conv strictly on the RLS branch
+        if self.rls_v3:
+            fast_q, _ = self.q_conv(x=fast_q, cache=None, output_final_state=False, cu_seqlens=cu_seqlens)
+            fast_k, _ = self.k_conv(x=fast_k, cache=None, output_final_state=False, cu_seqlens=cu_seqlens)
+            fast_v, _ = self.v_conv(x=fast_v, cache=None, output_final_state=False, cu_seqlens=cu_seqlens)
+
         fast_q = rearrange(fast_q, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads)
         fast_k = rearrange(fast_k, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads)
         fast_v = rearrange(fast_v, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads)
 
-        if self.qkv_silu:
+        if self.qkv_silu and not self.rls_v3:
             if self.no_v_silu:
                 fast_q = F.silu(fast_q)
                 fast_k = F.silu(fast_k)
@@ -425,13 +429,10 @@ class LaCTSWIGLULayer(nn.Module):
                 fast_k = F.silu(fast_k)
                 fast_v = F.silu(fast_v)
 
-        # per head l2 norm for fast_q, fast_k.
         fast_q = l2_norm(fast_q)
         fast_k = l2_norm(fast_k)
 
         if not self.ttt_nope:
-            #### Apply rotary embedding.  Here we use the same rope as the attention layer.
-            # I observed that using NoPE for ttt (No positional encoding) here also works.
             fast_q = rearrange(
                 fast_q, "(b n_h) s d -> b s (n_h d)", n_h=self.num_fw_heads
             )
@@ -459,24 +460,17 @@ class LaCTSWIGLULayer(nn.Module):
             fast_k = rearrange(
                 fast_k, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads
             )
-            #### RoPE done. ####
 
         if self.w0_w2_low_rank > 0:
             fw_w0 = self.w0().repeat(batch_size, 1, 1)
             fw_w2 = self.w2().repeat(batch_size, 1, 1)
         else:
-            fw_w0 = self.w0.repeat(
-                batch_size, 1, 1
-            )  # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
-            fw_w2 = self.w2.repeat(
-                batch_size, 1, 1
-            )  # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
+            fw_w0 = self.w0.repeat(batch_size, 1, 1)
+            fw_w2 = self.w2.repeat(batch_size, 1, 1)
 
-        fw_w1 = self.w1.repeat(
-            batch_size, 1, 1
-        )  # [nh, d_out, d_h] -> [b*nh, d_out, d_h]
+        fw_w1 = self.w1.repeat(batch_size, 1, 1)
 
-        lr = self.lr_proj(hidden_states)  # [b, s, num_heads * lr_dim_per_head]
+        lr = self.lr_proj(hidden_states)
         if self.lr_parameterization == "mamba":
             lr = torch.nn.functional.softplus(lr.float() + self.base_lr_inv)
         else:
@@ -489,7 +483,7 @@ class LaCTSWIGLULayer(nn.Module):
         fw_lr1, fw_lr2, fw_lr3 = fw_lr.chunk(3, dim=-1)
 
         if self.use_momentum:
-            momentum = self.momentum_proj(hidden_states).float()  # [b, s, nh]
+            momentum = self.momentum_proj(hidden_states).float()
             momentum = rearrange(
                 momentum, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads
             )
@@ -497,20 +491,29 @@ class LaCTSWIGLULayer(nn.Module):
             momentum = None
 
         if self.fp32_states:
-            # here we cast the fast weights to fp32, but all matmuls are still in bf16
-            # only fast weight updates are in fp32.  This is similar to bf16 training of slow weights.
             fw_w0 = fw_w0.to(torch.float32)
             fw_w1 = fw_w1.to(torch.float32)
             fw_w2 = fw_w2.to(torch.float32)
 
-        # [b * nh, s, d_ttt_head]
-        # [RLS-ADD] Dispatch to Bayesian Leaky-RLS when enabled; baseline paths untouched
-        if self.ttt_loss_type.startswith("bayesian_leaky_rls"):
-            gamma = torch.sigmoid(self.gamma_proj(hidden_states).float())  # [b, s, nh]
-            gamma = rearrange(
-                gamma, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads
-            )
+        if self.ttt_loss_type.startswith("bayesian_") or self.ttt_loss_type.startswith("rls_"):
+            if self.ttt_loss_type == "bayesian_rls_diag_noleak":
+                gamma = torch.ones(
+                    (batch_size * self.num_fw_heads, q_len, 1),
+                    device=hidden_states.device,
+                    dtype=torch.float32,
+                )
+            else:
+                gamma = torch.sigmoid(self.gamma_proj(hidden_states).float())
+                gamma = rearrange(
+                    gamma, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads
+                )
             rls_lam = F.softplus(self.log_rls_lambda.float()).repeat(batch_size, 1, 1)
+            if "frozen_basis" in self.ttt_loss_type:
+                basis_mode = "frozen"
+            elif "residual_w0w2" in self.ttt_loss_type:
+                basis_mode = "residual_leaky"
+            else:
+                basis_mode = "muon_raw"
             fw_x = block_causal_lact_swiglu_rls(
                 fw_w0,
                 fw_w1,
@@ -526,75 +529,66 @@ class LaCTSWIGLULayer(nn.Module):
                 chunk_size=self.lact_chunk_size,
                 use_muon=self.use_muon,
                 momentum=momentum,
-                diag_precision=(self.ttt_loss_type == "bayesian_leaky_rls_diag"),
+                diag_precision=("diag" in self.ttt_loss_type),
                 cg_iters=self.rls_cg_iters,
+                basis_mode=basis_mode,
+                normalize_phi=self.rls_v2,  # [RLS-V2/V3]
             )
-        elif self.ttt_prenorm:  # [RLS-ADD] changed from `if` to `elif`
-            # pre-norm version of ttt.   state = state + f(norm(state))
+        elif self.ttt_loss_type == "dot_product_leaky":
+            gamma = torch.sigmoid(self.gamma_proj(hidden_states).float())
+            gamma = rearrange(
+                gamma, "b s (n_h d) -> (b n_h) s d", n_h=self.num_fw_heads
+            )
+            fw_x = block_causal_lact_swiglu(
+                fw_w0,
+                fw_w1,
+                fw_w2,
+                fast_q,
+                fast_k,
+                fast_v,
+                fw_lr1,
+                fw_lr2,
+                fw_lr3,
+                chunk_size=self.lact_chunk_size,
+                use_muon=self.use_muon,
+                momentum=momentum,
+                gamma=gamma,
+            )
+        elif self.ttt_prenorm:
             if self.use_fused_kernel:
                 fw_x = prenorm_block_causal_lact_swiglu_fused_kernel_triton(
-                    fw_w0,
-                    fw_w1,
-                    fw_w2,
-                    fast_q,
-                    fast_k,
-                    fast_v,
-                    fw_lr1,
-                    fw_lr2,
-                    fw_lr3,
+                    fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
+                    fw_lr1, fw_lr2, fw_lr3,
                     chunk_size=self.lact_chunk_size,
                     use_muon=self.use_muon,
                     momentum=momentum,
                 )
             else:
                 fw_x = prenorm_block_causal_lact_swiglu(
-                    fw_w0,
-                    fw_w1,
-                    fw_w2,
-                    fast_q,
-                    fast_k,
-                    fast_v,
-                    fw_lr1,
-                    fw_lr2,
-                    fw_lr3,
+                    fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
+                    fw_lr1, fw_lr2, fw_lr3,
                     chunk_size=self.lact_chunk_size,
                     use_muon=self.use_muon,
                     momentum=momentum,
                 )
         else:
-            # post-norm version of ttt.   state = norm(state + f(state))
             if self.use_fused_kernel:
                 fw_x = postnorm_block_causal_lact_swiglu_fused_kernel_triton(
-                    fw_w0,
-                    fw_w1,
-                    fw_w2,
-                    fast_q,
-                    fast_k,
-                    fast_v,
-                    fw_lr1,
-                    fw_lr2,
-                    fw_lr3,
+                    fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
+                    fw_lr1, fw_lr2, fw_lr3,
                     chunk_size=self.lact_chunk_size,
                     use_muon=self.use_muon,
                     momentum=momentum,
                 )
             else:
                 fw_x = block_causal_lact_swiglu(
-                    fw_w0,
-                    fw_w1,
-                    fw_w2,
-                    fast_q,
-                    fast_k,
-                    fast_v,
-                    fw_lr1,
-                    fw_lr2,
-                    fw_lr3,
+                    fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
+                    fw_lr1, fw_lr2, fw_lr3,
                     chunk_size=self.lact_chunk_size,
                     use_muon=self.use_muon,
                     momentum=momentum,
                 )
 
-        # per-head output norm for ttt layer.
         ttt_x_normed = self.ttt_norm(fw_x)
         if self.learnable_ttt_scale:
             ttt_scale = F.silu(self.ttt_scale_proj(hidden_states), inplace=False)
@@ -606,6 +600,10 @@ class LaCTSWIGLULayer(nn.Module):
         ttt_x_normed = rearrange(
             ttt_x_normed, "(b n_h) s d -> b s (n_h d)", n_h=self.num_fw_heads
         )
+
+        # [RLS-V3] SiLU output gate
+        if self.rls_v3:
+            ttt_x_normed = ttt_x_normed * F.silu(self.g_proj(hidden_states))
 
         o = o + ttt_x_normed
         o = self.o_proj(o)
@@ -638,14 +636,12 @@ class LaCTSWIGLULayer(nn.Module):
             indices_q = indices_k
         elif q_len == 1:
             max_seqlen_q = 1
-            # There is a memcpy here, that is very bad.
             cu_seqlens_q = torch.arange(
                 batch_size + 1, dtype=torch.int32, device=q.device
             )
             indices_q = cu_seqlens_q[:-1]
             q = q.squeeze(1)
         else:
-            # The -q_len: slice assumes left padding.
             attention_mask = attention_mask[:, -q_len:]
             q, indices_q, cu_seqlens_q, max_seqlen_q = unpad_input(q, attention_mask)
 

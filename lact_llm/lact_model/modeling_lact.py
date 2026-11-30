@@ -202,7 +202,8 @@ class LaCTPreTrainedModel(PreTrainedModel):
 
             # [RLS-ADD] Restore gamma_proj bias after post_init() zeroes nn.Linear biases
             if hasattr(module, "gamma_proj"):
-                nn.init.constant_(module.gamma_proj.bias, 3.0)
+                gamma_layer = module.gamma_proj[-1] if isinstance(module.gamma_proj, nn.Sequential) else module.gamma_proj
+                nn.init.constant_(gamma_layer.bias, 3.0)
 
 
 class LaCTModel(LaCTPreTrainedModel):
